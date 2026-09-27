@@ -48,6 +48,10 @@ class StressTrajectoryTab(QFrame):
         self._syncing = False
         # Last valid axis indices, so a collision can be resolved by swapping.
         self._previous: dict[str, int] = {"x": 0, "y": 1}
+        # Only the first ``set_result`` picks the default axis pair; a later
+        # one (e.g. switching the NS/Neural-HJM source picker) must leave
+        # whatever axes the user already chose alone.
+        self._axes_initialized = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
@@ -145,13 +149,15 @@ class StressTrajectoryTab(QFrame):
             else []
         )
 
-        self._syncing = True
-        x_index = self.cmb_x.findData(DEFAULT_X)
-        y_index = self.cmb_y.findData(DEFAULT_Y)
-        self.cmb_x.setCurrentIndex(max(x_index, 0))
-        self.cmb_y.setCurrentIndex(max(y_index, 0))
-        self._syncing = False
-        self._remember_axes()
+        if not self._axes_initialized:
+            self._syncing = True
+            x_index = self.cmb_x.findData(DEFAULT_X)
+            y_index = self.cmb_y.findData(DEFAULT_Y)
+            self.cmb_x.setCurrentIndex(max(x_index, 0))
+            self.cmb_y.setCurrentIndex(max(y_index, 0))
+            self._syncing = False
+            self._remember_axes()
+            self._axes_initialized = True
 
         self.slider.blockSignals(True)
         self.slider.setMaximum(max(len(self._dates) - 1, 0))
