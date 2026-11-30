@@ -37,7 +37,7 @@ ace = ["ace-cream"]
 neural = ["torch>=2.5"]
 
 [dependency-groups]
-dev = ["pytest>=8.4", "pytest-cov>=7.0"]
+dev = ["pytest>=8.4", "pytest-cov>=7.0", "nuitka>=4"]
 
 [project.scripts]
 ycn-gui = "ycn.gui.app:main"

@@ -12,7 +12,7 @@ import networkx as nx
 from PySide6.QtCore import QObject, Signal, Slot
 import polars as pl
 
-from ycn.analysis.af_models import ModelSpec, ResidualModel
+from ycn.analysis.af_models import ResidualModel
 from ycn.analysis.cancellation import ComputationCancelled
 from ycn.analysis.config import PipelineConfig
 from ycn.analysis.evolution import (
@@ -27,9 +27,14 @@ from ycn.analysis.evolution_viz import (
     render_community_heatmap,
 )
 from ycn.analysis.gui_cache import GuiDataCache
+from ycn.analysis.jobs import (
+    layer_graphs_job,
+    model_data,
+    model_evolution_job,
+    ns_evolution_job,
+)
 from ycn.analysis.mln import (
     MLNConfig,
-    build_layer_graphs,
     build_multilayer_network,
     count_edge_types,
     layer_centrality_matrix,
@@ -42,13 +47,6 @@ from ycn.analysis.mln_viz import (
     render_mln_communities,
     render_mln_metrics,
 )
-from ycn.analysis.mln_evolution import (
-    compute_curve_factors,
-    compute_curve_factors_by_issuer,
-    compute_multiplex_evolution,
-    compute_stress_metrics,
-    compute_stress_metrics_by_issuer,
-)
 from ycn.analysis.mln_evolution_viz import (
     render_edge_evolution,
     render_factor_evolution,
@@ -56,7 +54,8 @@ from ycn.analysis.mln_evolution_viz import (
 )
 from ycn.analysis.multiplex_data import multiplex_tables
 from ycn.analysis.pipeline import PipelineResult, run_pipeline
-from ycn.analysis.residual_networks import compute_residual_networks, residual_cube
+from ycn.analysis.process_runner import run_in_process
+from ycn.analysis.residual_networks import compute_residual_networks
 from ycn.analysis.yield_curve import CurvePanel, NetworkKind, load_long_panel
 
 # Progress callbacks fire once per node pair -- tens of thousands of times for a
@@ -428,16 +427,16 @@ class MLNWorker(_ThrottledProgressMixin, QObject):
                     f"{cfg.measure} computation, so this may take a while."
                 )
 
-            layer_measures: dict[str, pl.DataFrame] = {}
-            layer_graphs = build_layer_graphs(
+            layer_graphs, layer_measures = run_in_process(
+                layer_graphs_job,
                 df,
                 cfg,
                 layer_column,
-                layer_values=values,
+                values,
+                self._edge_settings,
+                cancel_event=self._cancel_event,
                 progress=self._progress_wrapper,
                 status=self._status_wrapper,
-                edge_settings=self._edge_settings,
-                measures_out=layer_measures,
             )
 
             self._status_wrapper("MLN: assembling multiplex network")
@@ -620,12 +619,14 @@ class ResidualWorker(_ThrottledProgressMixin, QObject):
                 self.failed.emit("No rows remain for the residual networks.")
                 return
 
-            result = compute_residual_networks(
+            result = run_in_process(
+                compute_residual_networks,
                 long,
                 self._panel,
                 self._kind,
                 self._config.date_column,
                 threshold=self._threshold,
+                cancel_event=self._cancel_event,
                 progress=self._progress_wrapper,
                 status=self._status_wrapper,
             )
@@ -696,120 +697,29 @@ class MLNEvolutionWorker(_ThrottledProgressMixin, QObject):
                 self.failed.emit("No rows remain for the evolution analysis.")
                 return
 
-            edge_types, community_k, communities, layer_metrics, _windows = (
-                compute_multiplex_evolution(
-                    long,
-                    cfg,
-                    self._mln_config,
-                    self._evolution_config,
-                    edge_settings=self._edge_settings,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                )
+            data = run_in_process(
+                ns_evolution_job,
+                long,
+                cfg,
+                panel,
+                self._mln_config,
+                self._evolution_config,
+                self._edge_settings,
+                cancel_event=self._cancel_event,
+                progress=self._progress_wrapper,
+                status=self._status_wrapper,
             )
-            if self._cancel_event.is_set():
-                raise WorkerCancelled()
-
-            # Factors and stress are curve-level, not multiplex-level, so a
-            # failure in either must not discard the multiplex evolution that
-            # already succeeded -- the Links tab still has something to show.
-            # Same reasoning splits each of those two into a market half and a
-            # per-issuer half: a per-issuer failure must not lose the market
-            # result the "Average" selection needs.
-            factors = regimes = stress = pl.DataFrame()
-            issuer_factors: dict[str, pl.DataFrame] = {}
-            issuer_regimes: dict[str, pl.DataFrame] = {}
-            issuer_stress: dict[str, pl.DataFrame] = {}
-            skipped_issuers: list[str] = []
-            try:
-                factors, regimes = compute_curve_factors(
-                    long,
-                    panel,
-                    cfg.date_column,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                    status=self._status_wrapper,
-                )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Evolution: factor evolution skipped ({exc})")
-
-            try:
-                self._status_wrapper("Evolution: computing per-issuer factor evolution...")
-                issuer_factors, issuer_regimes, skipped_issuers = (
-                    compute_curve_factors_by_issuer(
-                        long,
-                        panel,
-                        cfg.date_column,
-                        window_size=self._evolution_config.window_size,
-                        step_size=self._evolution_config.step,
-                        progress=self._progress_wrapper,
-                        status=self._status_wrapper,
-                    )
-                )
-                if skipped_issuers:
-                    names = ", ".join(skipped_issuers[:6])
-                    self._status_wrapper(
-                        f"Evolution: {len(skipped_issuers)} issuer(s) skipped for "
-                        f"per-issuer factors ({names})"
-                    )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Evolution: per-issuer factor evolution skipped ({exc})")
-
-            try:
-                self._status_wrapper("Evolution: computing correlation stress...")
-                issuers, dates, cube, _terms, _skipped = residual_cube(
-                    long,
-                    panel,
-                    cfg.date_column,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                )
-                stress = compute_stress_metrics(
-                    cube,
-                    dates,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                )
-
-                self._status_wrapper("Evolution: computing per-issuer correlation stress...")
-                issuer_stress = compute_stress_metrics_by_issuer(
-                    issuers,
-                    dates,
-                    cube,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Evolution: stress analysis skipped ({exc})")
-
-            if self._cancel_event.is_set():
-                raise WorkerCancelled()
 
             self._status_wrapper("Evolution: rendering figures...")
+            factors, regimes = data["factors"], data["regimes"]
             result = MLNEvolutionResult(
-                edge_types=edge_types,
-                community_k=community_k,
-                communities=communities,
-                layer_metrics=layer_metrics,
-                factors=factors,
-                regimes=regimes,
-                stress=stress,
-                links_fig=render_edge_evolution(edge_types, community_k),
+                **data,
+                links_fig=render_edge_evolution(
+                    data["edge_types"], data["community_k"]
+                ),
                 factor_fig=render_factor_evolution(factors, regimes, std=False),
                 factor_std_fig=render_factor_evolution(factors, regimes, std=True),
-                stress_fig=render_stress_quadrants(stress),
-                issuer_factors=issuer_factors,
-                issuer_regimes=issuer_regimes,
-                issuer_stress=issuer_stress,
-                skipped_issuers=skipped_issuers,
+                stress_fig=render_stress_quadrants(data["stress"]),
             )
             self._status_wrapper("Evolution: complete.")
             self.progress.emit(1, 1, "done")
@@ -839,6 +749,7 @@ class ModelEvolutionWorker(_ThrottledProgressMixin, QObject):
 
     progress = Signal(int, int, str)
     status = Signal(str)
+    model_ready = Signal(str, object)  # ResidualModel.value, ModelEvolutionResult
     finished = Signal(object)  # dict[str, ModelEvolutionResult]
     failed = Signal(str)
     cancelled = Signal()
@@ -872,15 +783,24 @@ class ModelEvolutionWorker(_ThrottledProgressMixin, QObject):
                 return
 
             results: dict[str, ModelEvolutionResult] = {}
-            for model in self._models:
-                if self._cancel_event.is_set():
-                    raise WorkerCancelled()
-                try:
-                    results[model.value] = self._run_model(cfg, panel, long, model)
-                except WorkerCancelled:
-                    raise
-                except Exception as exc:  # noqa: BLE001 -- one model must not sink the rest
-                    self._status_wrapper(f"{model.label}: pass failed ({exc})")
+
+            def _on_model(key: str, data: dict) -> None:
+                results[key] = self._render_model(ResidualModel(key), data)
+                self.model_ready.emit(key, results[key])
+
+            run_in_process(
+                model_evolution_job,
+                long,
+                cfg,
+                panel,
+                self._evolution_config,
+                self._models,
+                self._seed,
+                cancel_event=self._cancel_event,
+                progress=self._progress_wrapper,
+                status=self._status_wrapper,
+                emit=_on_model,
+            )
 
             if self._cancel_event.is_set():
                 raise WorkerCancelled()
@@ -899,105 +819,26 @@ class ModelEvolutionWorker(_ThrottledProgressMixin, QObject):
         long: pl.DataFrame,
         model: ResidualModel,
     ) -> ModelEvolutionResult:
-        """One model's factor, per-issuer factor and stress passes.
+        """One model's pass run in this process (used by the tests)."""
+        data = model_data(
+            long,
+            cfg,
+            panel,
+            self._evolution_config,
+            model,
+            self._seed,
+            progress=self._progress_wrapper,
+            status=self._status_wrapper,
+        )
+        return self._render_model(model, data)
 
-        Factors and stress are independent, so a failure in either must not
-        discard the other. Each splits into a market half and a per-issuer half
-        for the same reason.
-        """
-        tag = model.label
-        spec = ModelSpec(model, seed=self._seed)
-        window, step = self._evolution_config.window_size, self._evolution_config.step
-
-        factors = regimes = stress = pl.DataFrame()
-        issuer_factors: dict[str, pl.DataFrame] = {}
-        issuer_regimes: dict[str, pl.DataFrame] = {}
-        issuer_stress: dict[str, pl.DataFrame] = {}
-        skipped_issuers: list[str] = []
-        try:
-            factors, regimes = compute_curve_factors(
-                long,
-                panel,
-                cfg.date_column,
-                model=spec,
-                window_size=window,
-                step_size=step,
-                status=self._status_wrapper,
-                log_prefix=tag,
-            )
-        except WorkerCancelled:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._status_wrapper(f"{tag}: factor evolution skipped ({exc})")
-
-        try:
-            self._status_wrapper(f"{tag}: computing per-issuer factor evolution...")
-            issuer_factors, issuer_regimes, skipped_issuers = (
-                compute_curve_factors_by_issuer(
-                    long,
-                    panel,
-                    cfg.date_column,
-                    model=spec,
-                    window_size=window,
-                    step_size=step,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                    log_prefix=tag,
-                )
-            )
-            if skipped_issuers:
-                names = ", ".join(skipped_issuers[:6])
-                self._status_wrapper(
-                    f"{tag}: {len(skipped_issuers)} issuer(s) skipped for "
-                    f"per-issuer factors ({names})"
-                )
-        except WorkerCancelled:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._status_wrapper(f"{tag}: per-issuer factor evolution skipped ({exc})")
-
-        try:
-            self._status_wrapper(f"{tag}: computing correlation stress...")
-            issuers, dates, cube, _terms, _skipped = residual_cube(
-                long,
-                panel,
-                cfg.date_column,
-                model=spec,
-                progress=self._progress_wrapper,
-                status=self._status_wrapper,
-                log_prefix=tag,
-            )
-            stress = compute_stress_metrics(cube, dates, window_size=window, step_size=step)
-
-            self._status_wrapper(f"{tag}: computing per-issuer correlation stress...")
-            issuer_stress = compute_stress_metrics_by_issuer(
-                issuers,
-                dates,
-                cube,
-                window_size=window,
-                step_size=step,
-                progress=self._progress_wrapper,
-                status=self._status_wrapper,
-                log_prefix=tag,
-            )
-        except WorkerCancelled:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._status_wrapper(f"{tag}: stress analysis skipped ({exc})")
-
-        if self._cancel_event.is_set():
-            raise WorkerCancelled()
-
-        self._status_wrapper(f"{tag}: rendering figures...")
+    def _render_model(self, model: ResidualModel, data: dict) -> ModelEvolutionResult:
+        """Draw one model's figures around its computed frames."""
+        self._status_wrapper(f"{model.label}: rendering figures...")
+        factors, regimes = data["factors"], data["regimes"]
         return ModelEvolutionResult(
-            factors=factors,
-            regimes=regimes,
-            stress=stress,
+            **data,
             factor_fig=render_factor_evolution(factors, regimes, std=False),
             factor_std_fig=render_factor_evolution(factors, regimes, std=True),
-            stress_fig=render_stress_quadrants(stress),
-            issuer_factors=issuer_factors,
-            issuer_regimes=issuer_regimes,
-            issuer_stress=issuer_stress,
-            skipped_issuers=skipped_issuers,
+            stress_fig=render_stress_quadrants(data["stress"]),
         )

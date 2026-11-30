@@ -1114,6 +1114,12 @@ wheels = [
 ]
 
 [[package]]
+name = "nuitka"
+version = "4.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/50/82/deda400c3a6316a16d6e16f83534ee237cc31d11bdc3c4b96893f3f6209d/nuitka-4.4.tar.gz", hash = "sha256:e38d9d1efbf50fb50166384ef8378370fd67e3b755a6fea2c82e0a06b9cd0d6b", size = 4946393, upload-time = "2026-11-26T10:23:15.169Z" }
+
+[[package]]
 name = "numba"
 version = "0.67.0rc1"
 source = { registry = "https://pypi.org/simple" }
@@ -2453,6 +2459,7 @@ neural = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "nuitka" },
     { name = "pytest" },
     { name = "pytest-cov" },
 ]
@@ -2489,6 +2496,7 @@ provides-extras = ["ace", "neural"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "nuitka", specifier = ">=4" },
     { name = "pytest", specifier = ">=8.4" },
     { name = "pytest-cov", specifier = ">=7.0" },
 ]

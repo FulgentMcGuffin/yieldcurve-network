@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
 # Set matplotlib backend before any GUI imports
@@ -16,6 +17,7 @@ from ycn.gui.main_window import MainWindow
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()  # spawned workers in frozen builds
     argv = list(sys.argv if argv is None else argv)
     # Helps high-DPI displays look crisp on Windows.
     QApplication.setHighDpiScaleFactorRoundingPolicy(

@@ -11,6 +11,7 @@ rsrc/pdfs/*.pdf
 src/ycn/*.bak
 **/*.bak
 **/*.corrupted.bak
+nuitka-crash-report.xml
 
 # C extensions
 *.so

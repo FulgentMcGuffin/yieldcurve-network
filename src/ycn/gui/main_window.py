@@ -265,6 +265,8 @@ class MainWindow(QMainWindow):
         # via the same _syncing-guard idiom used by the other synced combos.
         self._resid_source_pickers: list[QComboBox] = []
         self._syncing_resid_source: bool = False
+        # (source, issuer, id(result)) currently drawn on the picker tabs.
+        self._rendered: tuple[str, str, int] | None = None
         # Second, unlabelled picker on the same three tabs: "Average" (the
         # market-average result, existing behaviour) or a specific issuer's
         # own factor/stress evolution. Same sync idiom, populated once an
@@ -778,16 +780,18 @@ class MainWindow(QMainWindow):
     def _make_source_picker(self) -> QComboBox:
         """A combo choosing NS or an extra curve model's evolution results.
 
-        Entries come from the models ticked in Evolution Settings and are
-        filled by :meth:`_sync_source_items`. Every instance across the three
+        Entries are the finished results, filled by
+        :meth:`_sync_source_items`. Every instance across the three
         affected tabs stays in sync via ``_on_resid_source_changed``.
         """
         combo = QComboBox()
         combo.setToolTip(
             "Choose which curve model's factor/stress evolution these tabs "
-            "show. Each extra model appears here once it is ticked in "
-            "Evolution Settings, and is selectable after a run."
+            "show. A model appears here once its calculation has finished."
         )
+        # The list starts empty, so reserve room for the longest label.
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        combo.setMinimumWidth(220)
         combo.currentIndexChanged.connect(
             lambda _i, c=combo: self._on_resid_source_changed(c)
         )
@@ -801,27 +805,27 @@ class MainWindow(QMainWindow):
         return [m for m in EVOLUTION_MODELS if m.value in ticked]
 
     def _sync_source_items(self) -> None:
-        """Rebuild each picker's entries from the ticked models and their results.
+        """Rebuild each picker's entries from the results that exist.
 
-        NS is always first. A ticked model stays listed but disabled until its
-        pass has produced a result. If the current selection has become
-        unavailable, the pickers fall back to NS.
+        A source (NS or a ticked extra model) is listed only once its pass has
+        finished. The current selection is kept while it remains listed.
         """
-        models = self._checked_extra_models()
+        items: list[tuple[str, str]] = []
+        if self._evolution_result is not None:
+            items.append(("NS Resids", "ns"))
+        items += [
+            (f"{model.label} resids", model.value)
+            for model in self._checked_extra_models()
+            if model.value in self._model_results
+        ]
         for combo in self._resid_source_pickers:
-            current = combo.currentData() or "ns"
+            current = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
-            combo.addItem("NS Resids", "ns")
-            for model in models:
-                combo.addItem(f"{model.label} resids", model.value)
-                ready = model.value in self._model_results
-                combo.model().item(combo.count() - 1).setEnabled(ready)
-            index = combo.findData(current)
-            ready_now = index >= 0 and (
-                current == "ns" or current in self._model_results
-            )
-            combo.setCurrentIndex(index if ready_now else 0)
+            for label, value in items:
+                combo.addItem(label, value)
+            index = max(combo.findData(current), 0) if items else -1
+            combo.setCurrentIndex(index)
             combo.blockSignals(False)
         self._render_resid_source()
 
@@ -906,7 +910,7 @@ class MainWindow(QMainWindow):
     def _active_resid_source(self) -> str:
         if not self._resid_source_pickers:
             return "ns"
-        return self._resid_source_pickers[0].currentData()
+        return self._resid_source_pickers[0].currentData() or "ns"
 
     def _active_issuer_source(self) -> str:
         if not self._issuer_pickers:
@@ -948,9 +952,14 @@ class MainWindow(QMainWindow):
         source = self._active_resid_source()
         result = self._evolution_result if source == "ns" else self._model_results.get(source)
         if result is None:
+            self._rendered = None
             return
 
         issuer = self._active_issuer_source()
+        rendered = (source, issuer, id(result))
+        if rendered == self._rendered:
+            return
+        self._rendered = rendered
         if issuer == "average":
             factors, regimes, stress = result.factors, result.regimes, result.stress
             factor_fig = result.factor_fig
@@ -1947,7 +1956,7 @@ class MainWindow(QMainWindow):
 
         self._model_results = restore_model_evolutions(session)
         self._sync_source_items()
-        self._render_resid_source()
+        self._populate_issuer_picker()
 
         self._set_controls_enabled(True)
         self._update_view_data_button()
@@ -2257,6 +2266,7 @@ class MainWindow(QMainWindow):
             models,
             cancel_event=self._cancel_event,
         )
+        self._model_worker.model_ready.connect(self._on_model_ready)
         self._wire_stage(
             self._model_worker,
             self._model_worker_thread,
@@ -2372,6 +2382,7 @@ class MainWindow(QMainWindow):
         self._evolution_result = result
         self._show_figure(self.evo_links_layout, result.links_fig)
         self._populate_evo_centrality(result)
+        self._sync_source_items()
         self._populate_issuer_picker()
         self._append_log(
             f"Evolution rendered: {result.edge_types.height} window(s), "
@@ -2416,6 +2427,24 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(message)
         self._append_log(message)
 
+    def _on_model_ready(self, key: str, result: object) -> None:
+        """List one curve model as soon as its own pass has finished."""
+        if self._is_stale(self._model_worker):
+            return
+        if not isinstance(result, ModelEvolutionResult):
+            self._append_log(f"CURVE MODEL ERROR: unexpected {type(result)!r}")
+            return
+        self._model_results[key] = result
+        self._sync_source_items()
+        self._populate_issuer_picker()
+        self._append_log(
+            f"{ResidualModel(key).label} rendered: {result.factors.height} factor "
+            f"window(s), {result.stress.height} stress window(s), "
+            f"{len(result.issuer_factors)} issuer(s) with per-issuer factors, "
+            f"{len(result.issuer_stress)} issuer(s) with per-issuer stress."
+        )
+        self._update_view_data_button()
+
     def _on_model_evolution_finished(self, results: object) -> None:
         if self._is_stale(self._model_worker):
             return
@@ -2424,20 +2453,6 @@ class MainWindow(QMainWindow):
                 f"Unexpected curve-model result: {type(results)!r}"
             )
             return
-        self._model_results = {
-            key: value
-            for key, value in results.items()
-            if isinstance(value, ModelEvolutionResult)
-        }
-        self._sync_source_items()
-        self._populate_issuer_picker()
-        for key, result in self._model_results.items():
-            self._append_log(
-                f"{ResidualModel(key).label} rendered: {result.factors.height} factor "
-                f"window(s), {result.stress.height} stress window(s), "
-                f"{len(result.issuer_factors)} issuer(s) with per-issuer factors, "
-                f"{len(result.issuer_stress)} issuer(s) with per-issuer stress."
-            )
         missing = [m.label for m in self._checked_extra_models() if m.value not in results]
         if missing:
             self._append_log(f"Curve models with no result: {', '.join(missing)}.")
@@ -2450,8 +2465,6 @@ class MainWindow(QMainWindow):
         if self._is_stale(self._model_worker):
             return
         self._append_log(f"CURVE MODEL ERROR: {message}")
-        self._model_results = {}
-        self._sync_source_items()
         self._model_worker = None
         self._model_worker_thread = None
         self._update_view_data_button()
@@ -2470,6 +2483,7 @@ class MainWindow(QMainWindow):
 
     def _clear_evolution_tabs(self, message: str | None = None) -> None:
         text = message or "Evolution results will appear here after a build."
+        self._rendered = None
         for layout in (
             self.evo_links_layout,
             self.evo_factor_layout,
