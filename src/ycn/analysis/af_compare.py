@@ -58,7 +58,9 @@ from .yield_curve import CurvePanel, NetworkKind, parse_term_years
 # Residuals from a filtered state-space model are not the same statistical
 # object as those from a cross-sectional fit, so any model listed here is
 # flagged in the output rather than silently compared like for like.
-FILTERED_RESIDUAL_MODELS = frozenset({ResidualModel.NEURAL_HJM})
+FILTERED_RESIDUAL_MODELS = frozenset(
+    {ResidualModel.NEURAL_HJM, ResidualModel.SPDE, ResidualModel.KAN}
+)  # SPDE (two-sided smoother) and KAN (in-sample panel fit) are look-ahead too.
 
 
 @dataclass

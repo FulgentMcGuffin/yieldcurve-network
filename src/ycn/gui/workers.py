@@ -559,15 +559,14 @@ class MLNEvolutionResult:
 
 
 @dataclass
-class NeuralEvolutionResult:
-    """Artifacts from the optional Neural-HJM evolution pass.
+class ModelEvolutionResult:
+    """Artifacts from one extra curve model's evolution pass.
 
-    Deliberately shaped like the factor/regime/stress half of
-    :class:`MLNEvolutionResult` -- same field names, same meaning -- so the GUI
-    can swap between the two by which object it reads from, not by branching on
-    shape. There is no ``edge_types``/``community_k``/``links_fig`` here: the
-    multiplex structure itself does not depend on which curve model produced
-    the residuals, only the factor trajectory and the stress indicators do.
+    Shaped like the factor/regime/stress half of :class:`MLNEvolutionResult` --
+    same field names, same meaning -- so the GUI reads every model's result the
+    same way it reads the NS one. There is no ``edge_types``/``community_k``/
+    ``links_fig`` here: the multiplex structure does not depend on which curve
+    model produced the residuals.
     """
 
     factors: pl.DataFrame
@@ -821,25 +820,26 @@ class MLNEvolutionWorker(_ThrottledProgressMixin, QObject):
             self.failed.emit(f"Evolution analysis failed: {exc}")
 
 
-class NeuralEvolutionWorker(_ThrottledProgressMixin, QObject):
-    """Rolling-window factor and stress evolution under the Neural-HJM model.
+class ModelEvolutionWorker(_ThrottledProgressMixin, QObject):
+    """Rolling-window factor and stress evolution under each requested curve model.
 
-    Opt-in and gated on the NS evolution pass already being requested; runs
-    **after** :class:`MLNEvolutionWorker` finishes, not alongside it -- the
-    same reasoning as every stage in this chain: compute-bound Python gains
+    Runs **after** :class:`MLNEvolutionWorker` finishes, not alongside it: the
+    same reasoning as every stage in this chain. Compute-bound Python gains
     nothing from a second thread competing with the GUI for the interpreter,
-    and training one small network per issuer is the most CPU-heavy stage of
-    the four. Every status line is prefixed ``"Neural: "``.
+    and the neural models are the most CPU-heavy stages. Models run one after
+    another. A model whose pass fails is logged and left out of the result, so
+    the others still land. Every status line is prefixed with the model label.
 
-    Does not touch multiplex structure (edge composition, community *k*) --
-    that depends only on the connection measure, not on which curve model
-    produced the residuals, so it is computed once by ``MLNEvolutionWorker``
-    regardless of this stage running.
+    Multiplex structure (edge composition, community *k*) does not depend on
+    which curve model produced the residuals, so ``MLNEvolutionWorker`` computes
+    it once for every model.
+
+    Emits a ``dict`` keyed by ``ResidualModel.value``.
     """
 
     progress = Signal(int, int, str)
     status = Signal(str)
-    finished = Signal(object)  # NeuralEvolutionResult
+    finished = Signal(object)  # dict[str, ModelEvolutionResult]
     failed = Signal(str)
     cancelled = Signal()
 
@@ -848,6 +848,7 @@ class NeuralEvolutionWorker(_ThrottledProgressMixin, QObject):
         config: PipelineConfig,
         panel: CurvePanel,
         evolution_config: EvolutionConfig,
+        models: list[ResidualModel],
         *,
         seed: int = 0,
         cancel_event: threading.Event | None = None,
@@ -856,6 +857,7 @@ class NeuralEvolutionWorker(_ThrottledProgressMixin, QObject):
         self._config = config
         self._panel = panel
         self._evolution_config = evolution_config
+        self._models = list(models)
         self._seed = seed
         self._init_throttle(cancel_event)
 
@@ -863,119 +865,139 @@ class NeuralEvolutionWorker(_ThrottledProgressMixin, QObject):
     def run(self) -> None:
         try:
             cfg, panel = self._config, self._panel
-            self._status_wrapper("Neural: loading panel...")
+            self._status_wrapper("Models: loading panel...")
             long = load_long_panel(cfg, panel)
             if long.is_empty():
-                self.failed.emit("No rows remain for the Neural-HJM evolution.")
+                self.failed.emit("No rows remain for the extra curve models.")
                 return
 
-            model = ModelSpec(ResidualModel.NEURAL_HJM, seed=self._seed)
-
-            # As in MLNEvolutionWorker: factors and stress are independent, so
-            # a failure in either must not discard the other -- and each
-            # splits into a market half and a per-issuer half for the same
-            # reason.
-            factors = regimes = stress = pl.DataFrame()
-            issuer_factors: dict[str, pl.DataFrame] = {}
-            issuer_regimes: dict[str, pl.DataFrame] = {}
-            issuer_stress: dict[str, pl.DataFrame] = {}
-            skipped_issuers: list[str] = []
-            try:
-                factors, regimes = compute_curve_factors(
-                    long,
-                    panel,
-                    cfg.date_column,
-                    model=model,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                    status=self._status_wrapper,
-                    log_prefix="Neural",
-                )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Neural: factor evolution skipped ({exc})")
-
-            try:
-                self._status_wrapper("Neural: computing per-issuer factor evolution...")
-                issuer_factors, issuer_regimes, skipped_issuers = (
-                    compute_curve_factors_by_issuer(
-                        long,
-                        panel,
-                        cfg.date_column,
-                        model=model,
-                        window_size=self._evolution_config.window_size,
-                        step_size=self._evolution_config.step,
-                        progress=self._progress_wrapper,
-                        status=self._status_wrapper,
-                        log_prefix="Neural",
-                    )
-                )
-                if skipped_issuers:
-                    names = ", ".join(skipped_issuers[:6])
-                    self._status_wrapper(
-                        f"Neural: {len(skipped_issuers)} issuer(s) skipped for "
-                        f"per-issuer factors ({names})"
-                    )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Neural: per-issuer factor evolution skipped ({exc})")
-
-            try:
-                self._status_wrapper("Neural: computing correlation stress...")
-                issuers, dates, cube, _terms, _skipped = residual_cube(
-                    long,
-                    panel,
-                    cfg.date_column,
-                    model=model,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                    log_prefix="Neural",
-                )
-                stress = compute_stress_metrics(
-                    cube,
-                    dates,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                )
-
-                self._status_wrapper("Neural: computing per-issuer correlation stress...")
-                issuer_stress = compute_stress_metrics_by_issuer(
-                    issuers,
-                    dates,
-                    cube,
-                    window_size=self._evolution_config.window_size,
-                    step_size=self._evolution_config.step,
-                    progress=self._progress_wrapper,
-                    status=self._status_wrapper,
-                    log_prefix="Neural",
-                )
-            except WorkerCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._status_wrapper(f"Neural: stress analysis skipped ({exc})")
+            results: dict[str, ModelEvolutionResult] = {}
+            for model in self._models:
+                if self._cancel_event.is_set():
+                    raise WorkerCancelled()
+                try:
+                    results[model.value] = self._run_model(cfg, panel, long, model)
+                except WorkerCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 -- one model must not sink the rest
+                    self._status_wrapper(f"{model.label}: pass failed ({exc})")
 
             if self._cancel_event.is_set():
                 raise WorkerCancelled()
-
-            self._status_wrapper("Neural: rendering figures...")
-            result = NeuralEvolutionResult(
-                factors=factors,
-                regimes=regimes,
-                stress=stress,
-                factor_fig=render_factor_evolution(factors, regimes, std=False),
-                factor_std_fig=render_factor_evolution(factors, regimes, std=True),
-                stress_fig=render_stress_quadrants(stress),
-                issuer_factors=issuer_factors,
-                issuer_regimes=issuer_regimes,
-                issuer_stress=issuer_stress,
-                skipped_issuers=skipped_issuers,
-            )
-            self._status_wrapper("Neural: complete.")
+            self._status_wrapper("Models: complete.")
             self.progress.emit(1, 1, "done")
-            self.finished.emit(result)
+            self.finished.emit(results)
         except WorkerCancelled:
             self.cancelled.emit()
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(f"Neural-HJM evolution failed: {exc}")
+            self.failed.emit(f"Extra curve models failed: {exc}")
+
+    def _run_model(
+        self,
+        cfg: PipelineConfig,
+        panel: CurvePanel,
+        long: pl.DataFrame,
+        model: ResidualModel,
+    ) -> ModelEvolutionResult:
+        """One model's factor, per-issuer factor and stress passes.
+
+        Factors and stress are independent, so a failure in either must not
+        discard the other. Each splits into a market half and a per-issuer half
+        for the same reason.
+        """
+        tag = model.label
+        spec = ModelSpec(model, seed=self._seed)
+        window, step = self._evolution_config.window_size, self._evolution_config.step
+
+        factors = regimes = stress = pl.DataFrame()
+        issuer_factors: dict[str, pl.DataFrame] = {}
+        issuer_regimes: dict[str, pl.DataFrame] = {}
+        issuer_stress: dict[str, pl.DataFrame] = {}
+        skipped_issuers: list[str] = []
+        try:
+            factors, regimes = compute_curve_factors(
+                long,
+                panel,
+                cfg.date_column,
+                model=spec,
+                window_size=window,
+                step_size=step,
+                status=self._status_wrapper,
+                log_prefix=tag,
+            )
+        except WorkerCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._status_wrapper(f"{tag}: factor evolution skipped ({exc})")
+
+        try:
+            self._status_wrapper(f"{tag}: computing per-issuer factor evolution...")
+            issuer_factors, issuer_regimes, skipped_issuers = (
+                compute_curve_factors_by_issuer(
+                    long,
+                    panel,
+                    cfg.date_column,
+                    model=spec,
+                    window_size=window,
+                    step_size=step,
+                    progress=self._progress_wrapper,
+                    status=self._status_wrapper,
+                    log_prefix=tag,
+                )
+            )
+            if skipped_issuers:
+                names = ", ".join(skipped_issuers[:6])
+                self._status_wrapper(
+                    f"{tag}: {len(skipped_issuers)} issuer(s) skipped for "
+                    f"per-issuer factors ({names})"
+                )
+        except WorkerCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._status_wrapper(f"{tag}: per-issuer factor evolution skipped ({exc})")
+
+        try:
+            self._status_wrapper(f"{tag}: computing correlation stress...")
+            issuers, dates, cube, _terms, _skipped = residual_cube(
+                long,
+                panel,
+                cfg.date_column,
+                model=spec,
+                progress=self._progress_wrapper,
+                status=self._status_wrapper,
+                log_prefix=tag,
+            )
+            stress = compute_stress_metrics(cube, dates, window_size=window, step_size=step)
+
+            self._status_wrapper(f"{tag}: computing per-issuer correlation stress...")
+            issuer_stress = compute_stress_metrics_by_issuer(
+                issuers,
+                dates,
+                cube,
+                window_size=window,
+                step_size=step,
+                progress=self._progress_wrapper,
+                status=self._status_wrapper,
+                log_prefix=tag,
+            )
+        except WorkerCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._status_wrapper(f"{tag}: stress analysis skipped ({exc})")
+
+        if self._cancel_event.is_set():
+            raise WorkerCancelled()
+
+        self._status_wrapper(f"{tag}: rendering figures...")
+        return ModelEvolutionResult(
+            factors=factors,
+            regimes=regimes,
+            stress=stress,
+            factor_fig=render_factor_evolution(factors, regimes, std=False),
+            factor_std_fig=render_factor_evolution(factors, regimes, std=True),
+            stress_fig=render_stress_quadrants(stress),
+            issuer_factors=issuer_factors,
+            issuer_regimes=issuer_regimes,
+            issuer_stress=issuer_stress,
+            skipped_issuers=skipped_issuers,
+        )

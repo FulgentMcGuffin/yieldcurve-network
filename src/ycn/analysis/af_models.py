@@ -50,6 +50,10 @@ class ResidualModel(str, Enum):
     AFNS = "afns"
     DTAFNS = "dtafns"
     NEURAL_HJM = "neural_hjm"
+    SVENSSON = "svensson"
+    SPDE = "spde"
+    SELF_DRIVING = "self_driving"
+    KAN = "kan"
 
     @property
     def label(self) -> str:
@@ -58,12 +62,20 @@ class ResidualModel(str, Enum):
             ResidualModel.AFNS: "Arbitrage-Free Nelson-Siegel",
             ResidualModel.DTAFNS: "Discrete-Time AFNS",
             ResidualModel.NEURAL_HJM: "Neural HJM (experimental)",
+            ResidualModel.SVENSSON: "Svensson (4-factor)",
+            ResidualModel.SPDE: "DNS + SPDE residual field (two-sided)",
+            ResidualModel.SELF_DRIVING: "Self-driving NN loadings",
+            ResidualModel.KAN: "KAN loadings",
         }[self]
 
     @property
     def is_arbitrage_free(self) -> bool:
         """True when the model carries a no-arbitrage yield adjustment."""
-        return self is not ResidualModel.NS
+        return self in (
+            ResidualModel.AFNS,
+            ResidualModel.DTAFNS,
+            ResidualModel.NEURAL_HJM,
+        )
 
 
 class Estimator(str, Enum):
@@ -305,13 +317,90 @@ def _fit_arbitrage_free(
     return fit_two_step(maturities, yields, spec, on_chunk=on_chunk, **kwargs)
 
 
+def _fit_svensson(
+    maturities: np.ndarray,
+    yields: np.ndarray,
+    spec: ModelSpec,
+    *,
+    on_chunk: Callable[[], None] | None = None,
+    **kwargs: object,
+) -> PanelFit:
+    """Lazy wrapper: :mod:`ycn.analysis.af_svensson` imports this module."""
+    from .af_svensson import fit_svensson_panel
+
+    return fit_svensson_panel(maturities, yields, spec, on_chunk=on_chunk, **kwargs)
+
+
+def _fit_spde(
+    maturities: np.ndarray,
+    yields: np.ndarray,
+    spec: ModelSpec,
+    *,
+    on_chunk: Callable[[], None] | None = None,
+    **kwargs: object,
+) -> PanelFit:
+    """Lazy wrapper: :mod:`ycn.analysis.af_spde` imports this module."""
+    from .af_spde import fit_spde_panel
+
+    return fit_spde_panel(maturities, yields, spec, on_chunk=on_chunk, **kwargs)
+
+
+def _fit_selfdriving(
+    maturities: np.ndarray,
+    yields: np.ndarray,
+    spec: ModelSpec,
+    *,
+    on_chunk: Callable[[], None] | None = None,
+    **kwargs: object,
+) -> PanelFit:
+    """Lazy wrapper: :mod:`ycn.analysis.af_selfdriving` imports this module."""
+    from .af_selfdriving import fit_selfdriving_panel
+
+    return fit_selfdriving_panel(maturities, yields, spec, on_chunk=on_chunk, **kwargs)
+
+
+def _fit_kan(
+    maturities: np.ndarray,
+    yields: np.ndarray,
+    spec: ModelSpec,
+    *,
+    on_chunk: Callable[[], None] | None = None,
+    **kwargs: object,
+) -> PanelFit:
+    """Lazy wrapper: :mod:`ycn.analysis.af_kan` imports this module."""
+    from .af_kan import fit_kan_panel
+
+    return fit_kan_panel(maturities, yields, spec, on_chunk=on_chunk, **kwargs)
+
+
 FITTERS: dict[ResidualModel, PanelFitter] = {
     ResidualModel.NS: fit_ns_panel,
     ResidualModel.AFNS: _fit_arbitrage_free,
     ResidualModel.DTAFNS: _fit_arbitrage_free,
     # Requires the `neural` extra; raises a clear ImportError without it.
     ResidualModel.NEURAL_HJM: _fit_arbitrage_free,
+    ResidualModel.SVENSSON: _fit_svensson,
+    ResidualModel.SPDE: _fit_spde,
+    ResidualModel.SELF_DRIVING: _fit_selfdriving,
+    ResidualModel.KAN: _fit_kan,
 }
+
+
+# Curve models the GUI can run as extra evolution passes, beyond NS (which always
+# runs). Multi-curve is absent: it is one joint fit across issuers, which the
+# per-issuer pipeline cannot call.
+EVOLUTION_MODELS: tuple[ResidualModel, ...] = (
+    ResidualModel.NEURAL_HJM,
+    ResidualModel.SVENSSON,
+    ResidualModel.SPDE,
+    ResidualModel.SELF_DRIVING,
+    ResidualModel.KAN,
+)
+
+# The subset of EVOLUTION_MODELS that needs torch (the optional neural extra).
+TORCH_MODELS: frozenset[ResidualModel] = frozenset(
+    {ResidualModel.NEURAL_HJM, ResidualModel.SELF_DRIVING, ResidualModel.KAN}
+)
 
 
 def available_models() -> list[tuple[str, str]]:

@@ -49,7 +49,7 @@ class StressTrajectoryTab(QFrame):
         # Last valid axis indices, so a collision can be resolved by swapping.
         self._previous: dict[str, int] = {"x": 0, "y": 1}
         # Only the first ``set_result`` picks the default axis pair; a later
-        # one (e.g. switching the NS/Neural-HJM source picker) must leave
+        # one (e.g. switching the NS/model source picker) must leave
         # whatever axes the user already chose alone.
         self._axes_initialized = False
 

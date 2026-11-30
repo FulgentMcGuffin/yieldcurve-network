@@ -25,14 +25,17 @@ from ycn.analysis.session import Session
 from ycn.gui.workers import (
     MLNEvolutionResult,
     MLNResult,
-    NeuralEvolutionResult,
+    ModelEvolutionResult,
     ResidualResult,
 )
 
 MLN = "mln"
 RESIDUAL = "residual"
 EVOLUTION = "evolution"
-NEURAL_EVOLUTION = "neural_evolution"
+# Per-model evolution results live under "model_evolution.<ResidualModel.value>".
+MODEL_EVOLUTION = "model_evolution"
+# Archives written before the generic form stored Neural-HJM under this key.
+LEGACY_NEURAL_EVOLUTION = "neural_evolution"
 
 ISSUER_COLUMN = "__issuer__"
 
@@ -124,23 +127,26 @@ def capture_evolution(session: Session, result: MLNEvolutionResult) -> None:
     )
 
 
-def capture_neural_evolution(session: Session, result: NeuralEvolutionResult) -> None:
-    """Store a :class:`NeuralEvolutionResult` into ``session``."""
-    session.scalars[NEURAL_EVOLUTION] = {"skipped_issuers": list(result.skipped_issuers)}
+def capture_model_evolution(
+    session: Session, model: str, result: ModelEvolutionResult
+) -> None:
+    """Store one extra curve model's :class:`ModelEvolutionResult` into ``session``.
+
+    Args:
+        session: Archive being written.
+        model: ``ResidualModel.value`` the result belongs to.
+        result: The result to store.
+    """
+    prefix = f"{MODEL_EVOLUTION}.{model}"
+    session.scalars[prefix] = {"skipped_issuers": list(result.skipped_issuers)}
     session.frames.update(
         {
-            f"{NEURAL_EVOLUTION}.factors": result.factors,
-            f"{NEURAL_EVOLUTION}.regimes": result.regimes,
-            f"{NEURAL_EVOLUTION}.stress": result.stress,
-            f"{NEURAL_EVOLUTION}.issuer_factors": _flatten_by_issuer(
-                result.issuer_factors
-            ),
-            f"{NEURAL_EVOLUTION}.issuer_regimes": _flatten_by_issuer(
-                result.issuer_regimes
-            ),
-            f"{NEURAL_EVOLUTION}.issuer_stress": _flatten_by_issuer(
-                result.issuer_stress
-            ),
+            f"{prefix}.factors": result.factors,
+            f"{prefix}.regimes": result.regimes,
+            f"{prefix}.stress": result.stress,
+            f"{prefix}.issuer_factors": _flatten_by_issuer(result.issuer_factors),
+            f"{prefix}.issuer_regimes": _flatten_by_issuer(result.issuer_regimes),
+            f"{prefix}.issuer_stress": _flatten_by_issuer(result.issuer_stress),
         }
     )
 
@@ -272,33 +278,41 @@ def restore_evolution(session: Session) -> MLNEvolutionResult | None:
     )
 
 
-def restore_neural_evolution(session: Session) -> NeuralEvolutionResult | None:
-    """Rebuild the Neural-HJM evolution result, re-rendering its three figures."""
-    if NEURAL_EVOLUTION not in session.scalars:
-        return None
-    factors = session.frame(f"{NEURAL_EVOLUTION}.factors")
-    regimes = session.frame(f"{NEURAL_EVOLUTION}.regimes")
-    stress = session.frame(f"{NEURAL_EVOLUTION}.stress")
-    scalars = session.scalars.get(NEURAL_EVOLUTION, {})
-
-    return NeuralEvolutionResult(
+def _restore_model_evolution(session: Session, prefix: str) -> ModelEvolutionResult:
+    """Rebuild one model's result under ``prefix``, re-rendering its figures."""
+    factors = session.frame(f"{prefix}.factors")
+    regimes = session.frame(f"{prefix}.regimes")
+    stress = session.frame(f"{prefix}.stress")
+    scalars = session.scalars.get(prefix, {})
+    return ModelEvolutionResult(
         factors=factors,
         regimes=regimes,
         stress=stress,
         factor_fig=render_factor_evolution(factors, regimes, std=False),
         factor_std_fig=render_factor_evolution(factors, regimes, std=True),
         stress_fig=render_stress_quadrants(stress),
-        issuer_factors=_unflatten_by_issuer(
-            session.frame(f"{NEURAL_EVOLUTION}.issuer_factors")
-        ),
-        issuer_regimes=_unflatten_by_issuer(
-            session.frame(f"{NEURAL_EVOLUTION}.issuer_regimes")
-        ),
-        issuer_stress=_unflatten_by_issuer(
-            session.frame(f"{NEURAL_EVOLUTION}.issuer_stress")
-        ),
+        issuer_factors=_unflatten_by_issuer(session.frame(f"{prefix}.issuer_factors")),
+        issuer_regimes=_unflatten_by_issuer(session.frame(f"{prefix}.issuer_regimes")),
+        issuer_stress=_unflatten_by_issuer(session.frame(f"{prefix}.issuer_stress")),
         skipped_issuers=list(scalars.get("skipped_issuers", [])),
     )
+
+
+def restore_model_evolutions(session: Session) -> dict[str, ModelEvolutionResult]:
+    """Rebuild every stored extra-model result, keyed by ``ResidualModel.value``.
+
+    Maps the legacy Neural-HJM key onto ``neural_hjm`` so old archives still open.
+    """
+    results = {
+        key[len(MODEL_EVOLUTION) + 1 :]: _restore_model_evolution(session, key)
+        for key in session.scalars
+        if key.startswith(f"{MODEL_EVOLUTION}.")
+    }
+    if LEGACY_NEURAL_EVOLUTION in session.scalars and "neural_hjm" not in results:
+        results["neural_hjm"] = _restore_model_evolution(
+            session, LEGACY_NEURAL_EVOLUTION
+        )
+    return results
 
 
 def settings_summary(settings: dict[str, Any]) -> str:

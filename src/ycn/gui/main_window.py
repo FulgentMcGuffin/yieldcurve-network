@@ -52,7 +52,13 @@ from matplotlib.backends.backend_qt5agg import FigureCanvas
 from matplotlib.figure import Figure
 import polars as pl
 
-from ycn.analysis.af_models import NEURAL_AVAILABLE, NEURAL_IMPORT_ERROR
+from ycn.analysis.af_models import (
+    EVOLUTION_MODELS,
+    NEURAL_AVAILABLE,
+    NEURAL_IMPORT_ERROR,
+    TORCH_MODELS,
+    ResidualModel,
+)
 from ycn.analysis.config import PipelineConfig
 from ycn.analysis.data_access import (
     column_date_bounds,
@@ -113,11 +119,11 @@ from ycn.gui.ns_residuals_tab import NSResidualsTab
 from ycn.gui.session_io import (
     capture_evolution,
     capture_mln,
-    capture_neural_evolution,
+    capture_model_evolution,
     capture_residual,
     restore_evolution,
     restore_mln,
-    restore_neural_evolution,
+    restore_model_evolutions,
     restore_residual,
     settings_summary,
 )
@@ -129,8 +135,8 @@ from ycn.gui.workers import (
     MLNEvolutionWorker,
     MLNResult,
     MLNWorker,
-    NeuralEvolutionResult,
-    NeuralEvolutionWorker,
+    ModelEvolutionResult,
+    ModelEvolutionWorker,
     ResidualResult,
     ResidualWorker,
 )
@@ -161,6 +167,20 @@ def _force_dark_surface(widget: QWidget, color: str = BG_SIDEBAR) -> None:
     palette.setColor(QPalette.ColorRole.Button, qcolor)
     widget.setPalette(palette)
 
+
+
+def _runnable_models(values: object) -> tuple[str, ...]:
+    """Keep the saved extra-model values this install can run.
+
+    Models that need torch are dropped when the neural extra is missing, so an
+    archive saved on a fuller install loads cleanly.
+    """
+    known = {
+        m.value
+        for m in EVOLUTION_MODELS
+        if m not in TORCH_MODELS or NEURAL_AVAILABLE
+    }
+    return tuple(str(v) for v in (values or []) if str(v) in known)
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -234,12 +254,14 @@ class MainWindow(QMainWindow):
         self._evolution_worker: MLNEvolutionWorker | None = None
         self._evolution_worker_thread: QThread | None = None
         self._evolution_result: MLNEvolutionResult | None = None
-        self._neural_evolution_worker: NeuralEvolutionWorker | None = None
-        self._neural_evolution_worker_thread: QThread | None = None
-        self._neural_evolution_result: NeuralEvolutionResult | None = None
+        self._model_worker: ModelEvolutionWorker | None = None
+        self._model_worker_thread: QThread | None = None
+        # Extra curve-model results keyed by ResidualModel.value; NS stays in
+        # _evolution_result.
+        self._model_results: dict[str, ModelEvolutionResult] = {}
         self._active_stages: set[str] = set()
         # "Evo: Resids"/"Evo: Cov"/"Evo: Cov(t)" each carry a picker choosing
-        # between the NS and Neural-HJM evolution results; they stay in sync
+        # between the NS and the extra curve-model results; they stay in sync
         # via the same _syncing-guard idiom used by the other synced combos.
         self._resid_source_pickers: list[QComboBox] = []
         self._syncing_resid_source: bool = False
@@ -658,9 +680,9 @@ class MainWindow(QMainWindow):
 
         # "Evo: Resids" holds the two factor views as sub-tabs so they can be
         # read against each other without another top-level tab each. When
-        # the Neural-HJM pass has also run, a picker above the sub-tabs lets
+        # extra curve models have also run, a picker above the sub-tabs lets
         # the user switch which model's factors these (and the two Cov tabs)
-        # show; the picker only becomes selectable once that result exists.
+        # show; each model's entry appears once it is ticked in Evolution Settings.
         self.tabs_evo_resids = QTabWidget()
         self.tabs_evo_resids.setObjectName("ResultTabs")
         self.evo_factor_layout, factor_page = self._figure_page()
@@ -754,26 +776,54 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------- residual source picker
     def _make_source_picker(self) -> QComboBox:
-        """A combo choosing NS vs. Neural-HJM evolution results.
+        """A combo choosing NS or an extra curve model's evolution results.
 
-        "Neural-HJM resids" starts disabled (there is nothing to show until
-        that stage has actually run) and every instance across the three
+        Entries come from the models ticked in Evolution Settings and are
+        filled by :meth:`_sync_source_items`. Every instance across the three
         affected tabs stays in sync via ``_on_resid_source_changed``.
         """
         combo = QComboBox()
-        combo.addItem("NS Resids", "ns")
-        combo.addItem("Neural-HJM resids", "neural")
-        combo.model().item(1).setEnabled(False)
         combo.setToolTip(
             "Choose which curve model's factor/stress evolution these tabs "
-            "show. Neural-HJM resids only becomes available after a run with "
-            "both 'Run Evolution' and 'Run Neural-HJM' ticked."
+            "show. Each extra model appears here once it is ticked in "
+            "Evolution Settings, and is selectable after a run."
         )
         combo.currentIndexChanged.connect(
             lambda _i, c=combo: self._on_resid_source_changed(c)
         )
         self._resid_source_pickers.append(combo)
+        self._sync_source_items()
         return combo
+
+    def _checked_extra_models(self) -> list[ResidualModel]:
+        """Extra models ticked in Evolution Settings, in registry order."""
+        ticked = set(self._evolution_config.extra_models)
+        return [m for m in EVOLUTION_MODELS if m.value in ticked]
+
+    def _sync_source_items(self) -> None:
+        """Rebuild each picker's entries from the ticked models and their results.
+
+        NS is always first. A ticked model stays listed but disabled until its
+        pass has produced a result. If the current selection has become
+        unavailable, the pickers fall back to NS.
+        """
+        models = self._checked_extra_models()
+        for combo in self._resid_source_pickers:
+            current = combo.currentData() or "ns"
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("NS Resids", "ns")
+            for model in models:
+                combo.addItem(f"{model.label} resids", model.value)
+                ready = model.value in self._model_results
+                combo.model().item(combo.count() - 1).setEnabled(ready)
+            index = combo.findData(current)
+            ready_now = index >= 0 and (
+                current == "ns" or current in self._model_results
+            )
+            combo.setCurrentIndex(index if ready_now else 0)
+            combo.blockSignals(False)
+        self._render_resid_source()
 
     def _make_issuer_picker(self) -> QComboBox:
         """A second, unlabelled combo choosing "Average" vs. one issuer.
@@ -863,22 +913,11 @@ class MainWindow(QMainWindow):
             return "average"
         return self._issuer_pickers[0].currentData() or "average"
 
-    def _set_neural_source_available(self, available: bool) -> None:
-        """Enable/disable "Neural-HJM resids" on every picker, and fall back."""
-        for combo in self._resid_source_pickers:
-            combo.model().item(1).setEnabled(available)
-        if not available:
-            for combo in self._resid_source_pickers:
-                combo.blockSignals(True)
-                combo.setCurrentIndex(0)
-                combo.blockSignals(False)
-        self._render_resid_source()
-
     def _populate_issuer_picker(self) -> None:
         """(Re)build the issuer entries from whichever evolution result(s) exist.
 
-        Takes the union across both the NS and Neural-HJM results so an
-        issuer that succeeded under one model but not the other still shows
+        Takes the union across the NS and every extra-model result so an
+        issuer that succeeded under one model but not another still shows
         up -- switching the model picker to it then falls back to "no data"
         via the same empty-frame handling ``render_factor_evolution``/
         ``render_stress_quadrants`` already do, rather than the issuer
@@ -886,7 +925,7 @@ class MainWindow(QMainWindow):
         present, otherwise falls back to "Average".
         """
         issuers: set[str] = set()
-        for result in (self._evolution_result, self._neural_evolution_result):
+        for result in (self._evolution_result, *self._model_results.values()):
             if result is not None:
                 issuers.update(result.issuer_factors)
                 issuers.update(result.issuer_stress)
@@ -907,11 +946,7 @@ class MainWindow(QMainWindow):
     def _render_resid_source(self) -> None:
         """Draw whichever evolution result + issuer selection the pickers choose."""
         source = self._active_resid_source()
-        result = (
-            self._neural_evolution_result
-            if source == "neural"
-            else self._evolution_result
-        )
+        result = self._evolution_result if source == "ns" else self._model_results.get(source)
         if result is None:
             return
 
@@ -1053,7 +1088,6 @@ class MainWindow(QMainWindow):
             return title, residual.metrics
 
         evolution = self._evolution_result
-        neural = self._neural_evolution_result
 
         if title == "Evo: Links":
             if evolution is None:
@@ -1062,10 +1096,12 @@ class MainWindow(QMainWindow):
 
         if title in ("Evo: Resids", "Evo: Cov", "Evo: Cov(t)"):
             source = self._active_resid_source()
-            result = neural if source == "neural" else evolution
+            result = evolution if source == "ns" else self._model_results.get(source)
             if result is None:
                 return None
-            model_label = "Neural-HJM resids" if source == "neural" else "NS Resids"
+            model_label = (
+                "NS Resids" if source == "ns" else f"{ResidualModel(source).label} resids"
+            )
             issuer = self._active_issuer_source()
             if issuer == "average":
                 factors, regimes, stress = result.factors, result.regimes, result.stress
@@ -1523,6 +1559,7 @@ class MainWindow(QMainWindow):
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._evolution_config = dialog.get_config()
+            self._sync_source_items()
             self._append_log(
                 f"Evolution settings: window={self._evolution_config.window_size}, "
                 f"step={self._evolution_config.step}, "
@@ -1530,14 +1567,14 @@ class MainWindow(QMainWindow):
                 f"edge threshold={self._evolution_config.independent_threshold:.2f}, "
                 f"centrality={self._evolution_config.centrality}, "
                 f"run_centrality={self._evolution_config.run_centrality}, "
-                f"run_neural_hjm={self._evolution_config.run_neural_hjm}"
+                f"extra_models={list(self._evolution_config.extra_models)}"
             )
 
     def _on_evolution_checkbox_toggled(self, checked: bool) -> None:
         """Clear evolution-dependent settings when "Run Evolution" is unchecked."""
         if not checked:
             self._evolution_config.run_centrality = False
-            self._evolution_config.run_neural_hjm = False
+            self._evolution_config.extra_models = ()
 
     def _show_edge_settings(self) -> None:
         from ycn.gui.edge_settings_dialog import EdgeSettingsDialog
@@ -1660,7 +1697,7 @@ class MainWindow(QMainWindow):
             },
             "evolution": {
                 "enabled": self.chk_evolution.isChecked(),
-                "run_neural_hjm": self._evolution_config.run_neural_hjm,
+                "extra_models": list(self._evolution_config.extra_models),
                 "window_size": self._evolution_config.window_size,
                 "step": self._evolution_config.step,
                 "expanding": self._evolution_config.expanding,
@@ -1800,7 +1837,7 @@ class MainWindow(QMainWindow):
                         settings.get("independent_threshold", 0.33)
                     ),
                     run_centrality=bool(evo.get("run_centrality", False)),
-                    run_neural_hjm=bool(evo.get("run_neural_hjm", False)) and NEURAL_AVAILABLE,
+                    extra_models=_runnable_models(evo.get("extra_models", [])),
                 )
                 self.chk_evolution.blockSignals(True)
                 self.chk_evolution.setChecked(bool(evo.get("enabled")))
@@ -1834,8 +1871,8 @@ class MainWindow(QMainWindow):
             capture_residual(session, self._residual_result)
         if self._evolution_result is not None:
             capture_evolution(session, self._evolution_result)
-        if self._neural_evolution_result is not None:
-            capture_neural_evolution(session, self._neural_evolution_result)
+        for model_value, result in self._model_results.items():
+            capture_model_evolution(session, model_value, result)
 
         try:
             written = save_session(path, session)
@@ -1908,8 +1945,8 @@ class MainWindow(QMainWindow):
             self._show_figure(self.evo_links_layout, self._evolution_result.links_fig)
             self._populate_evo_centrality(self._evolution_result)
 
-        self._neural_evolution_result = restore_neural_evolution(session)
-        self._set_neural_source_available(self._neural_evolution_result is not None)
+        self._model_results = restore_model_evolutions(session)
+        self._sync_source_items()
         self._render_resid_source()
 
         self._set_controls_enabled(True)
@@ -1930,7 +1967,7 @@ class MainWindow(QMainWindow):
                 self._mln_result,
                 self._residual_result,
                 self._evolution_result,
-                self._neural_evolution_result,
+                *self._model_results.values(),
             )
         )
 
@@ -2116,8 +2153,8 @@ class MainWindow(QMainWindow):
             # Reserved now, started when the residual pass reports back, so the
             # run does not look finished in between.
             self._active_stages.add("evolution")
-            if self._evolution_config.run_neural_hjm and NEURAL_AVAILABLE:
-                self._active_stages.add("neural_evolution")
+            if self._evolution_config.extra_models:
+                self._active_stages.add("model_evolution")
             self._set_evolution_building()
         else:
             self._clear_evolution_tabs(
@@ -2188,42 +2225,46 @@ class MainWindow(QMainWindow):
             self._on_evolution_cancelled,
         )
 
-    def _start_neural_evolution_if_pending(self) -> None:
-        """Begin the Neural-HJM pass, once the NS evolution pass has finished.
+    def _start_model_evolution_if_pending(self) -> None:
+        """Begin the extra curve-model passes, once the NS evolution pass has finished.
 
         Called from both the NS evolution finish and failure handlers: a
         failed NS pass must not silently cancel this one, mirroring how the
         residual pass's failure does not cancel evolution.
         """
-        if "neural_evolution" not in self._active_stages:
+        if "model_evolution" not in self._active_stages:
             return
-        if self._neural_evolution_worker is not None or self._cancel_event.is_set():
+        if self._model_worker is not None or self._cancel_event.is_set():
             return
         if self._last_config is None or self._panel is None:
-            self._stage_done("neural_evolution")
+            self._stage_done("model_evolution")
             return
 
         panel = self._panel
         self._sync_evolution_from_sidebar()
+        models = self._checked_extra_models()
         self._append_log(
-            f"Neural-HJM evolution: window={self._evolution_config.window_size}, "
-            f"step={self._evolution_config.step}"
+            "Curve models: "
+            f"{', '.join(m.label for m in models)} "
+            f"(window={self._evolution_config.window_size}, "
+            f"step={self._evolution_config.step})"
         )
-        self._neural_evolution_worker_thread = QThread(self)
-        self._neural_evolution_worker = NeuralEvolutionWorker(
+        self._model_worker_thread = QThread(self)
+        self._model_worker = ModelEvolutionWorker(
             self._last_config,
             panel,
             self._evolution_config,
+            models,
             cancel_event=self._cancel_event,
         )
         self._wire_stage(
-            self._neural_evolution_worker,
-            self._neural_evolution_worker_thread,
-            self._on_neural_evolution_progress,
-            self._on_neural_evolution_status,
-            self._on_neural_evolution_finished,
-            self._on_neural_evolution_failed,
-            self._on_neural_evolution_cancelled,
+            self._model_worker,
+            self._model_worker_thread,
+            self._on_model_evolution_progress,
+            self._on_model_evolution_status,
+            self._on_model_evolution_finished,
+            self._on_model_evolution_failed,
+            self._on_model_evolution_cancelled,
         )
 
     @staticmethod
@@ -2343,7 +2384,7 @@ class MainWindow(QMainWindow):
         self._evolution_worker_thread = None
         self._update_view_data_button()
         self._stage_done("evolution")
-        self._start_neural_evolution_if_pending()
+        self._start_model_evolution_if_pending()
 
     def _on_evolution_failed(self, message: str) -> None:
         if self._is_stale(self._evolution_worker):
@@ -2354,7 +2395,7 @@ class MainWindow(QMainWindow):
         self._evolution_worker_thread = None
         self._update_view_data_button()
         self._stage_done("evolution")
-        self._start_neural_evolution_if_pending()
+        self._start_model_evolution_if_pending()
 
     def _on_evolution_cancelled(self) -> None:
         if self._is_stale(self._evolution_worker):
@@ -2362,57 +2403,65 @@ class MainWindow(QMainWindow):
         self._evolution_worker = None
         self._evolution_worker_thread = None
 
-    # ------------------------------------------------------ neural evolution signals
-    def _on_neural_evolution_progress(self, done: int, total: int, desc: str) -> None:
-        if self._is_stale(self._neural_evolution_worker) or total <= 0:
+    # ------------------------------------------------------ model evolution signals
+    def _on_model_evolution_progress(self, done: int, total: int, desc: str) -> None:
+        if self._is_stale(self._model_worker) or total <= 0:
             return
         self.progress.setValue(int(100 * done / total))
-        self.lbl_status.setText(f"Neural: {desc}")
+        self.lbl_status.setText(f"Models: {desc}")
 
-    def _on_neural_evolution_status(self, message: str) -> None:
-        if self._is_stale(self._neural_evolution_worker):
+    def _on_model_evolution_status(self, message: str) -> None:
+        if self._is_stale(self._model_worker):
             return
         self.lbl_status.setText(message)
         self._append_log(message)
 
-    def _on_neural_evolution_finished(self, result: object) -> None:
-        if self._is_stale(self._neural_evolution_worker):
+    def _on_model_evolution_finished(self, results: object) -> None:
+        if self._is_stale(self._model_worker):
             return
-        if not isinstance(result, NeuralEvolutionResult):
-            self._on_neural_evolution_failed(
-                f"Unexpected Neural-HJM result: {type(result)!r}"
+        if not isinstance(results, dict):
+            self._on_model_evolution_failed(
+                f"Unexpected curve-model result: {type(results)!r}"
             )
             return
-        self._neural_evolution_result = result
-        self._set_neural_source_available(True)
+        self._model_results = {
+            key: value
+            for key, value in results.items()
+            if isinstance(value, ModelEvolutionResult)
+        }
+        self._sync_source_items()
         self._populate_issuer_picker()
-        self._append_log(
-            f"Neural-HJM evolution rendered: {result.factors.height} factor "
-            f"window(s), {result.stress.height} stress window(s), "
-            f"{len(result.issuer_factors)} issuer(s) with per-issuer factors, "
-            f"{len(result.issuer_stress)} issuer(s) with per-issuer stress."
-        )
-        self._neural_evolution_worker = None
-        self._neural_evolution_worker_thread = None
+        for key, result in self._model_results.items():
+            self._append_log(
+                f"{ResidualModel(key).label} rendered: {result.factors.height} factor "
+                f"window(s), {result.stress.height} stress window(s), "
+                f"{len(result.issuer_factors)} issuer(s) with per-issuer factors, "
+                f"{len(result.issuer_stress)} issuer(s) with per-issuer stress."
+            )
+        missing = [m.label for m in self._checked_extra_models() if m.value not in results]
+        if missing:
+            self._append_log(f"Curve models with no result: {', '.join(missing)}.")
+        self._model_worker = None
+        self._model_worker_thread = None
         self._update_view_data_button()
-        self._stage_done("neural_evolution")
+        self._stage_done("model_evolution")
 
-    def _on_neural_evolution_failed(self, message: str) -> None:
-        if self._is_stale(self._neural_evolution_worker):
+    def _on_model_evolution_failed(self, message: str) -> None:
+        if self._is_stale(self._model_worker):
             return
-        self._append_log(f"NEURAL-HJM ERROR: {message}")
-        self._neural_evolution_result = None
-        self._set_neural_source_available(False)
-        self._neural_evolution_worker = None
-        self._neural_evolution_worker_thread = None
+        self._append_log(f"CURVE MODEL ERROR: {message}")
+        self._model_results = {}
+        self._sync_source_items()
+        self._model_worker = None
+        self._model_worker_thread = None
         self._update_view_data_button()
-        self._stage_done("neural_evolution")
+        self._stage_done("model_evolution")
 
-    def _on_neural_evolution_cancelled(self) -> None:
-        if self._is_stale(self._neural_evolution_worker):
+    def _on_model_evolution_cancelled(self) -> None:
+        if self._is_stale(self._model_worker):
             return
-        self._neural_evolution_worker = None
-        self._neural_evolution_worker_thread = None
+        self._model_worker = None
+        self._model_worker_thread = None
 
     # ------------------------------------------------------ evolution canvases
     def _evolution_placeholder(self, layout: QVBoxLayout, message: str) -> None:
@@ -2441,8 +2490,8 @@ class MainWindow(QMainWindow):
         self.tab_factor_std_t.set_placeholder(text)
         self.tab_cov_t.set_placeholder(text)
         self._evolution_result = None
-        self._neural_evolution_result = None
-        self._set_neural_source_available(False)
+        self._model_results = {}
+        self._sync_source_items()
         self._populate_issuer_picker()
         self._update_view_data_button()
 
@@ -2522,7 +2571,7 @@ class MainWindow(QMainWindow):
             (self._mln_worker_thread, "MLN"),
             (self._residual_worker_thread, "NS residuals"),
             (self._evolution_worker_thread, "Evolution"),
-            (self._neural_evolution_worker_thread, "Neural-HJM"),
+            (self._model_worker_thread, "Curve models"),
         ):
             if thread is None or not thread.isRunning():
                 continue
@@ -2539,15 +2588,15 @@ class MainWindow(QMainWindow):
         self._retire_worker(self._residual_worker, self._residual_worker_thread)
         self._retire_worker(self._evolution_worker, self._evolution_worker_thread)
         self._retire_worker(
-            self._neural_evolution_worker, self._neural_evolution_worker_thread
+            self._model_worker, self._model_worker_thread
         )
         self._cleanup_mln_worker()
         self._residual_worker = None
         self._residual_worker_thread = None
         self._evolution_worker = None
         self._evolution_worker_thread = None
-        self._neural_evolution_worker = None
-        self._neural_evolution_worker_thread = None
+        self._model_worker = None
+        self._model_worker_thread = None
         self._active_stages.clear()
 
         self._clear_mln_tabs("Render cancelled.")
@@ -3033,7 +3082,7 @@ class MainWindow(QMainWindow):
             self._mln_worker_thread,
             self._residual_worker_thread,
             self._evolution_worker_thread,
-            self._neural_evolution_worker_thread,
+            self._model_worker_thread,
         ):
             if thread is not None and thread.isRunning():
                 thread.quit()

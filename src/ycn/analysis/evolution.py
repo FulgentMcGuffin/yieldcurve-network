@@ -82,9 +82,9 @@ class EvolutionConfig:
             window loop, filling the "Evo: Centrality" tab. Opt-in because it
             adds one centrality solve per layer per window; the structural
             metrics the other evolution tabs need do not require it.
-        run_neural_hjm: Also fit the Neural HJM model and compute its factor/stress
-            evolution alongside Nelson-Siegel. GUI-side control flag; the analysis
-            layer does not use it directly.
+        extra_models: ``ResidualModel`` values, as strings, of the extra curve
+            models to run alongside Nelson-Siegel. GUI-side control; the analysis
+            layer does not read it.
     """
 
     window_size: int = 252
@@ -99,9 +99,10 @@ class EvolutionConfig:
     measure: str = "distance_correlation"
     edge_settings: dict | None = None
     run_centrality: bool = False
-    run_neural_hjm: bool = False
+    extra_models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        self.extra_models = tuple(self.extra_models)
         if isinstance(self.community_method, str):
             self.community_method = CommunityMethod(self.community_method)
 

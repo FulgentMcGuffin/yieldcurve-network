@@ -16,8 +16,32 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ycn.analysis.af_models import EVOLUTION_MODELS, TORCH_MODELS, ResidualModel
 from ycn.analysis.evolution import CommunityMethod, EvolutionConfig
 from ycn.gui.styles import APP_STYLE, BG_SIDEBAR
+
+_MODEL_TOOLTIPS: dict[ResidualModel, str] = {
+    ResidualModel.NEURAL_HJM: (
+        "Experimental Neural HJM. Trains one small net per issuer twice; the "
+        "slowest extra pass. Runs only with Run Evolution ticked."
+    ),
+    ResidualModel.SVENSSON: (
+        "Four-factor Svensson curve (second curvature term). Not arbitrage-free. "
+        "Fast."
+    ),
+    ResidualModel.SPDE: (
+        "DNS residuals minus a smoothed Gaussian residual field. Two-sided "
+        "smoother: uses future dates, so residuals are optimistic."
+    ),
+    ResidualModel.SELF_DRIVING: (
+        "Time-varying neural loadings on DNS, updated one step at a time from "
+        "past errors. Experimental, simplified from Kooiker et al. (2026)."
+    ),
+    ResidualModel.KAN: (
+        "Spline loadings over maturity, fitted to the whole panel. In-sample, so "
+        "residuals are optimistic. Experimental."
+    ),
+}
 
 
 def _community_method_label(method: CommunityMethod | str) -> str:
@@ -53,14 +77,14 @@ class EvolutionSettingsDialog(QDialog):
 
         Args:
             evolution_enabled: Whether the sidebar's "Run Evolution" is ticked.
-                "Run Centrality" and "Run Neural-HJM" are meaningless without it.
+                "Run Centrality" and the extra curve models are meaningless without it.
             neural_available: Whether the optional 'neural' extra is installed.
             neural_import_error: Error message if neural is not available.
         """
         super().__init__(parent)
         self.setWindowTitle("Evolution Analysis Settings")
         self.setModal(True)
-        self.resize(400, 420)
+        self.resize(420, 540)
         self.setStyleSheet(APP_STYLE)
         self._force_dark_bg()
 
@@ -165,29 +189,25 @@ class EvolutionSettingsDialog(QDialog):
         )
         form.addRow("Centrality trajectories:", self.chk_run_centrality)
 
-        # Neural-HJM evolution
-        self.chk_run_neural_hjm = QCheckBox("Run Neural-HJM")
-        self.chk_run_neural_hjm.setChecked(
-            self.initial_config.run_neural_hjm and self.evolution_enabled
-        )
-        self.chk_run_neural_hjm.setEnabled(self.evolution_enabled and self.neural_available)
-        if self.neural_available:
-            self.chk_run_neural_hjm.setToolTip(
-                "Also fit the experimental Neural HJM model (needs the neural "
-                "extra) and compute its factor/stress evolution alongside the "
-                "Nelson-Siegel one, for the market average and every issuer on "
-                "its own. Only runs when Run Evolution is also ticked; adds a "
-                "fourth, sequential analysis stage — this is the slowest of "
-                "them, since it trains one small neural net per issuer twice "
-                "over (once for the residual/stress cube, once more for the "
-                "issuer's own factor trajectory)."
-            )
-        else:
-            self.chk_run_neural_hjm.setToolTip(
-                "Needs the optional neural extra (uv sync --extra neural): "
+        # Extra curve models, each its own evolution pass after Nelson-Siegel
+        checked = set(self.initial_config.extra_models)
+        models_box = QVBoxLayout()
+        models_box.setSpacing(4)
+        self.model_checks: dict[ResidualModel, QCheckBox] = {}
+        for model in EVOLUTION_MODELS:
+            chk = QCheckBox(model.label)
+            ok = model not in TORCH_MODELS or self.neural_available
+            chk.setChecked(model.value in checked and self.evolution_enabled and ok)
+            chk.setEnabled(self.evolution_enabled and ok)
+            chk.setToolTip(
+                _MODEL_TOOLTIPS[model]
+                if ok
+                else "Needs the optional neural extra (uv sync --extra neural): "
                 f"{self.neural_import_error}"
             )
-        form.addRow("Neural-HJM evolution:", self.chk_run_neural_hjm)
+            models_box.addWidget(chk)
+            self.model_checks[model] = chk
+        form.addRow("Extra curve models:", models_box)
 
         # Independent threshold (read-only, informational)
         lbl_threshold = QLabel(f"{self.initial_config.independent_threshold:.2f}")
@@ -240,5 +260,7 @@ class EvolutionSettingsDialog(QDialog):
             measure=self.initial_config.measure,
             edge_settings=self.initial_config.edge_settings,
             run_centrality=self.chk_run_centrality.isChecked(),
-            run_neural_hjm=self.chk_run_neural_hjm.isChecked(),
+            extra_models=tuple(
+                m.value for m, chk in self.model_checks.items() if chk.isChecked()
+            ),
         )

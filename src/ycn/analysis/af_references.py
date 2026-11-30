@@ -74,6 +74,89 @@ REFERENCES: dict[str, Reference] = {
     for ref in (
         # -- Implemented -----------------------------------------------------
         Reference(
+            key="svensson1994_ns4",
+            title=(
+                "Estimating and interpreting forward interest rates: Sweden 1992-1994"
+            ),
+            authors="Svensson, L.E.O.",
+            year=1994,
+            venue="NBER Working Paper 4871",
+            identifier="NBER w4871",
+            url="https://www.nber.org/papers/w4871",
+            status=ReferenceStatus.IMPLEMENTED,
+            models=(ResidualModel.SVENSSON,),
+            notes=(
+                "Adds a second curvature term to Nelson-Siegel. Source for "
+                "af_svensson.svensson_basis. Not arbitrage-free; zero adjustment."
+            ),
+        ),
+        Reference(
+            key="spde_term_structure2025",
+            title="Forecasting the Term Structure of Interest Rates with SPDE-Based Models",
+            authors="Not recorded here; verify on arXiv",
+            year=2025,
+            venue="arXiv preprint",
+            identifier="arXiv:2512.23910",
+            url="https://arxiv.org/abs/2512.23910",
+            status=ReferenceStatus.IMPLEMENTED,
+            models=(ResidualModel.SPDE,),
+            notes=(
+                "Models DNS residuals as a Gaussian random field over time and "
+                "maturity. ycn uses dense separable exponential kernels, not sparse "
+                "SPDE precision matrices, and a two-sided smoother that is look-ahead. "
+                "See af_spde module docstring."
+            ),
+        ),
+        Reference(
+            key="kooiker2026_selfdriving",
+            title="Self-driving neural networks for term structure modeling",
+            authors="Kooiker, S., van Brummelen, J., Schaumburg, J. & Zamojski, M.",
+            year=2026,
+            venue="Tinbergen Institute Discussion Paper 26-007/III",
+            identifier="TI DP 26-007/III",
+            url="https://papers.tinbergen.nl/26007.pdf",
+            status=ReferenceStatus.IMPLEMENTED,
+            models=(ResidualModel.SELF_DRIVING,),
+            notes=(
+                "EXPERIMENTAL, SIMPLIFIED. Time-varying NN loadings on a DNS base, "
+                "updated by a score-driven step. Omits the paper's identification "
+                "restrictions and full filter derivation; the correction is an "
+                "additive zero-initialised term. One-sided: residuals use past data "
+                "only."
+            ),
+        ),
+        Reference(
+            key="liu2024_kan",
+            title="KAN: Kolmogorov-Arnold Networks",
+            authors="Liu, Z. et al.",
+            year=2024,
+            venue="arXiv preprint",
+            identifier="arXiv:2404.19756",
+            url="https://arxiv.org/abs/2404.19756",
+            status=ReferenceStatus.IMPLEMENTED,
+            models=(ResidualModel.KAN,),
+            notes=(
+                "Source of the KAN edge used for the maturity loadings: a SiLU base "
+                "plus a cubic B-spline. Implemented in-house in af_kan (no pykan). "
+                "In-sample panel fit, so residuals are optimistic."
+            ),
+        ),
+        Reference(
+            key="multicurve_dl2024",
+            title="Multiple Yield Curve Modeling and Forecasting using Deep Learning",
+            authors="Not recorded here; verify on arXiv",
+            year=2024,
+            venue="arXiv preprint",
+            identifier="arXiv:2401.16985",
+            url="https://arxiv.org/abs/2401.16985",
+            status=ReferenceStatus.IMPLEMENTED,
+            models=(),
+            notes=(
+                "Source for af_multicurve. Joint shared-loading network across curves. "
+                "Not in the FITTERS registry: the registry is one issuer per call."
+            ),
+        ),
+        Reference(
             key="cdr2011_afns",
             title="The affine arbitrage-free class of Nelson-Siegel term structure models",
             authors="Christensen, J.H.E., Diebold, F.X. & Rudebusch, G.D.",
