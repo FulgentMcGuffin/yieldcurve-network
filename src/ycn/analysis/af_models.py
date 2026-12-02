@@ -12,7 +12,9 @@ see ``.mex/patterns/add-residual-model.md``.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -26,7 +28,20 @@ from .yield_curve_factors import fit_nelson_siegel
 # it, so probing this at GUI start-up never pays torch's import cost (or forces
 # it onto every user) just to decide whether to grey out a checkbox. Mirrors
 # the ``ACE_AVAILABLE`` pattern in ``analysis/measures.py``.
-NEURAL_AVAILABLE = importlib.util.find_spec("torch") is not None
+def _neural_available() -> bool:
+    if importlib.util.find_spec("torch") is not None:
+        return True
+    # Nuitka may bundle torch without exposing it to find_spec.
+    if getattr(sys, "frozen", False):
+        try:
+            importlib.import_module("torch")
+            return True
+        except ImportError:
+            return False
+    return False
+
+
+NEURAL_AVAILABLE = _neural_available()
 NEURAL_IMPORT_ERROR: str | None = (
     None if NEURAL_AVAILABLE else "torch is not installed (uv sync --extra neural)"
 )

@@ -7,6 +7,7 @@ Output: dist/app.dist/ycn-gui.exe
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -14,17 +15,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # Compiled into the exe if imported. These explode the C backend (or are unused).
+# torch is required for Neural HJM / self-driving / KAN evolution models.
 NOFOLLOW = (
-    "torch",
-    "torchgen",
-    "functorch",
     "sympy",
     "mpmath",
     "redis",
+    "array_api_compat.vendor_tests",
 )
 
 
 def main() -> None:
+    if importlib.util.find_spec("torch") is None:
+        raise SystemExit(
+            "torch not installed — run `uv sync --extra neural` before building the GUI."
+        )
     cmd = [
         sys.executable,
         "-m",
@@ -36,6 +40,12 @@ def main() -> None:
         "--include-qt-plugins=platforms,styles,imageformats,iconengines",
         "--include-package=ycn",
         "--include-package=array_api_compat",
+        "--include-package=torch",
+        "--include-package-data=torch",
+        "--include-module=ycn.analysis.af_neural",
+        "--include-module=ycn.analysis.af_selfdriving",
+        "--include-module=ycn.analysis.af_kan",
+        "--include-package-data=graspologic",
         "--include-module=PySide6.QtWebEngineWidgets",
         "--include-module=PySide6.QtWebEngineCore",
         "--include-module=PySide6.QtWebChannel",
